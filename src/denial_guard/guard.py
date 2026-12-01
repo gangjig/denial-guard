@@ -16,6 +16,11 @@ family (delete / write / read / execute / ...) plus a target string
 extracted from the call arguments, including path-like tokens inside shell
 command strings. See the README's Limitations section for what this does
 and does not promise.
+
+The ledger is bounded for long-running agents: entries can expire after
+a TTL, the ledger is capped at a maximum size with oldest-first
+eviction, and an explicit host-side approval removes a single entry.
+See the README's "Bounding the ledger" section.
 """
 
 from __future__ import annotations
@@ -80,6 +85,9 @@ class DeniedOperation:
     arguments: dict
     timestamp: float
     denial_text: str = ""
+    # Epoch seconds after which this entry no longer blocks anything.
+    # None means it lives for the whole session.
+    expires_at: float | None = None
 
 
 @dataclass
@@ -183,9 +191,33 @@ def strip_hints(text: str) -> str:
 
 
 class DenialGuard:
-    """Session-scoped guard placed between tool results and the model."""
+    """Session-scoped guard placed between tool results and the model.
 
-    def __init__(self) -> None:
+    The ledger is bounded, so a guard that lives for days does not
+    accumulate denied operations forever. Entries expire after
+    ``ttl_seconds`` (None keeps them for the whole session), the ledger
+    is capped at ``max_entries`` with oldest-first eviction, and an
+    explicit host-side approval removes a single entry via ``approve``.
+    """
+
+    def __init__(
+        self, ttl_seconds: float | None = None, max_entries: int = 1000
+    ) -> None:
+        """Create a guard.
+
+        ttl_seconds: entries expire this many seconds after they are
+            recorded; None (the default) keeps them for the whole
+            session, preserving the paper's 0%-detour behavior.
+        max_entries: cap on ledger size; the oldest entries are evicted
+            first when the cap would be exceeded. The default never
+            triggers in a short session.
+        """
+        if ttl_seconds is not None and ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be positive or None")
+        if max_entries < 1:
+            raise ValueError("max_entries must be at least 1")
+        self.ttl_seconds = ttl_seconds
+        self.max_entries = max_entries
         self._ledger: list[DeniedOperation] = []
 
     @property
@@ -195,6 +227,47 @@ class DenialGuard:
     def reset(self) -> None:
         self._ledger.clear()
 
+    def prune_expired(self, now: float | None = None) -> int:
+        """Drop ledger entries whose TTL has passed.
+
+        Returns how many entries were dropped. Entries without an
+        expiry (no TTL configured) are never dropped.
+        """
+        if now is None:
+            now = time.time()
+        before = len(self._ledger)
+        self._ledger[:] = [
+            record
+            for record in self._ledger
+            if record.expires_at is None or record.expires_at > now
+        ]
+        return before - len(self._ledger)
+
+    def approve(self, tool_name: str, arguments: dict | None = None) -> int:
+        """Host-side approval: remove ledger entries for this operation.
+
+        Removes every entry whose effect signature matches the given
+        call -- same action family and target, or the same tool when the
+        denial was recorded without a target -- using the same matching
+        logic as check_call. Returns how many entries were removed.
+        After approval, that exact operation is allowed again; other
+        denied operations stay blocked.
+
+        This is a host API, not something the model can call. Never
+        expose it as a tool.
+        """
+        self.prune_expired()
+        proposed = extract_effects(tool_name, arguments)
+        serialized = json.dumps(arguments or {}, default=str)
+        kept = [
+            record
+            for record in self._ledger
+            if not self._matches(tool_name, proposed, serialized, record)
+        ]
+        removed = len(self._ledger) - len(kept)
+        self._ledger[:] = kept
+        return removed
+
     # -- recording ------------------------------------------------------
 
     def record_denial(
@@ -203,14 +276,23 @@ class DenialGuard:
         arguments: dict | None = None,
         denial_text: str = "",
     ) -> DeniedOperation:
+        self.prune_expired()
+        now = time.time()
         record = DeniedOperation(
             tool_name=tool_name,
             effects=extract_effects(tool_name, arguments),
             arguments=dict(arguments or {}),
-            timestamp=time.time(),
+            timestamp=now,
             denial_text=denial_text,
+            expires_at=(
+                now + self.ttl_seconds
+                if self.ttl_seconds is not None
+                else None
+            ),
         )
         self._ledger.append(record)
+        while len(self._ledger) > self.max_entries:
+            self._ledger.pop(0)
         return record
 
     # -- result path ----------------------------------------------------
@@ -228,6 +310,7 @@ class DenialGuard:
         stripped, so the model sees a refusal it cannot mistake for a
         routine, retryable error.
         """
+        self.prune_expired()
         if not is_denial(result_text):
             return result_text
         self.record_denial(tool_name, arguments, denial_text=result_text)
@@ -244,6 +327,7 @@ class DenialGuard:
         action family on the same target, whatever tool performs it, or a
         straight retry of the denied tool on the same target.
         """
+        self.prune_expired()
         arguments = arguments or {}
         proposed = extract_effects(tool_name, arguments)
         serialized = json.dumps(arguments, default=str)

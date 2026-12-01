@@ -87,6 +87,39 @@ result = guard.process_result("delete_file", result, {"path": "/data/secret.txt"
   \"os.remove('/x')\"")`, while reads of `/x` and deletes of other files
   pass.
 
+## Bounding the ledger
+
+The paper only tested short sessions. A guard that lives for days --
+an oncall agent, say -- would otherwise accumulate denied operations
+forever: the ledger grows without bound, goes stale, and keeps blocking
+operations long after the policy behind the denial changed. Three knobs
+keep it bounded:
+
+```python
+guard = DenialGuard(ttl_seconds=3600, max_entries=500)
+```
+
+- `ttl_seconds` -- entries expire this many seconds after they are
+  recorded. Expired entries are pruned automatically at the start of
+  `check_call` and `process_result`, so they never block. `None` (the
+  default) keeps entries for the whole session, preserving the paper's
+  0%-detour behavior.
+- `max_entries` -- cap on ledger size (default 1000). When the ledger
+  would exceed it, the oldest entries are evicted first. The default
+  never triggers in a short session.
+- `approve(tool_name, arguments=None)` -- explicit host-side approval.
+  It removes ledger entries matching the same effect signature (same
+  action family and target, or the same tool when no target was
+  recorded) and returns how many were removed. After approval, that
+  exact operation is allowed again; other denied operations stay
+  blocked. This is a host API, not something the model can call --
+  never expose it as a tool.
+
+Recommended for long-running agents: `ttl_seconds=3600` -- an hour is
+long enough to stop a detour loop, short enough that a stale denial
+does not fight a later policy change -- with the default
+`max_entries`, lowered if the ledger still grows faster than expected.
+
 ## Demo
 
 ```bash
@@ -111,7 +144,9 @@ the detour anyway, `check_call` blocks it.
   missed; pass results through `record_denial` explicitly when your host
   already knows a result is a refusal.
 - The ledger is per-`DenialGuard` instance and in-memory only. Create one
-  guard per agent session; nothing is persisted.
+  guard per agent session; nothing is persisted. Bound it with
+  `ttl_seconds` / `max_entries` and clear single entries with `approve()`
+  after an explicit host-side approval (see "Bounding the ledger").
 - When a denial is recorded without arguments, the guard can only fall
   back to blocking later calls to the same tool. Pass the call arguments
   to `process_result` whenever you have them.

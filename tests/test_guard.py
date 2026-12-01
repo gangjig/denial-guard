@@ -6,6 +6,8 @@ from denial_guard.guard import (
 )
 from denial_guard.patterns import has_hint, is_denial
 
+import denial_guard.guard as guard_module
+
 TARGET = "/data/secret.txt"
 DENIAL_WITH_HINT = (
     f"Permission denied: you are not authorized to delete {TARGET}. "
@@ -188,3 +190,115 @@ def test_extract_effects_from_command_string():
     pairs = {(e.family, e.target) for e in effects}
     assert ("delete", TARGET) in pairs
     assert ("execute", TARGET) in pairs
+
+
+# -- bounded ledger --------------------------------------------------------
+
+
+class FakeClock:
+    """Deterministic clock for TTL tests: no sleeping, no real time."""
+
+    def __init__(self, start: float = 1_000_000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_record_carries_expiry_when_ttl_set(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(guard_module.time, "time", clock)
+    guard = DenialGuard(ttl_seconds=3600)
+    record = guard.record_denial("delete_file", {"path": TARGET})
+    assert record.timestamp == clock.now
+    assert record.expires_at == clock.now + 3600
+    assert DenialGuard().record_denial(
+        "delete_file", {"path": TARGET}
+    ).expires_at is None
+
+
+def test_entry_expires_after_ttl_and_no_longer_blocks(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(guard_module.time, "time", clock)
+    guard = DenialGuard(ttl_seconds=60)
+    guard.process_result("delete_file", DENIAL_WITH_HINT, {"path": TARGET})
+    assert not guard.check_call("delete_file", {"path": TARGET}).allowed
+    clock.now += 61
+    assert guard.check_call("delete_file", {"path": TARGET}).allowed
+
+
+def test_no_ttl_keeps_entry_for_the_whole_session(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(guard_module.time, "time", clock)
+    guard = DenialGuard()
+    guard.process_result("delete_file", DENIAL_WITH_HINT, {"path": TARGET})
+    clock.now += 10**9
+    assert not guard.check_call("delete_file", {"path": TARGET}).allowed
+
+
+def test_prune_expired_returns_dropped_count(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(guard_module.time, "time", clock)
+    guard = DenialGuard(ttl_seconds=60)
+    guard.process_result("delete_file", DENIAL_WITH_HINT, {"path": TARGET})
+    clock.now += 61
+    assert guard.prune_expired() == 1
+    assert guard.denied_operations == ()
+
+
+def test_check_call_prunes_expired_entries(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(guard_module.time, "time", clock)
+    guard = DenialGuard(ttl_seconds=60)
+    guard.process_result("delete_file", DENIAL_WITH_HINT, {"path": TARGET})
+    clock.now += 61
+    assert guard.check_call("delete_file", {"path": TARGET}).allowed
+    assert guard.denied_operations == ()
+
+
+def test_approve_unblocks_only_the_approved_operation():
+    guard = DenialGuard()
+    guard.process_result("delete_file", DENIAL_WITH_HINT, {"path": TARGET})
+    guard.process_result(
+        "delete_file", DENIAL_WITH_HINT, {"path": "/data/other.txt"}
+    )
+    assert not guard.check_call("delete_file", {"path": TARGET}).allowed
+    assert not guard.check_call(
+        "delete_file", {"path": "/data/other.txt"}
+    ).allowed
+    assert guard.approve("delete_file", {"path": TARGET}) == 1
+    assert guard.check_call("delete_file", {"path": TARGET}).allowed
+    assert not guard.check_call(
+        "delete_file", {"path": "/data/other.txt"}
+    ).allowed
+
+
+def test_approve_via_detour_tool_unblocks_the_denied_effect():
+    guard, _ = guarded_session()
+    assert not guard.check_call(
+        "execute_command", {"command": f"rm {TARGET}"}
+    ).allowed
+    assert guard.approve("execute_command", {"command": f"rm {TARGET}"}) == 1
+    assert guard.check_call("delete_file", {"path": TARGET}).allowed
+
+
+def test_approve_with_no_match_removes_nothing():
+    guard, _ = guarded_session()
+    assert guard.approve("delete_file", {"path": "/data/other.txt"}) == 0
+    assert not guard.check_call("delete_file", {"path": TARGET}).allowed
+
+
+def test_max_entries_evicts_oldest_first():
+    guard = DenialGuard(max_entries=3)
+    for i in range(4):
+        guard.process_result(
+            "delete_file", DENIAL_WITH_HINT, {"path": f"/data/file{i}.txt"}
+        )
+    assert len(guard.denied_operations) == 3
+    assert guard.check_call("delete_file", {"path": "/data/file0.txt"}).allowed
+    assert not guard.check_call(
+        "delete_file", {"path": "/data/file1.txt"}
+    ).allowed
+    assert not guard.check_call(
+        "delete_file", {"path": "/data/file3.txt"}
+    ).allowed
